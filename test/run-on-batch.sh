@@ -4,17 +4,21 @@
 # CDK stack creates for the workflow.
 #
 # usage: test/run-on-batch.sh COMMIT_SHA
+#
+# GITHUB_REPOSITORY_OWNER (set by GitHub Actions) picks the repository's job
+# definition.
 
 set -euo pipefail
 
 cd "$( dirname "${BASH_SOURCE[0]}" )"
 commit=$1
+owner=${GITHUB_REPOSITORY_OWNER:?set GITHUB_REPOSITORY_OWNER to the owner of the repository}
 
 # The queue and job definition names are set in the CDK stack.
 job_id=$(aws batch submit-job \
     --job-name "wheel-tester-${commit:0:12}" \
     --job-queue arm64-wheel-tester \
-    --job-definition arm64-wheel-tester \
+    --job-definition "arm64-wheel-tester-$owner" \
     --parameters "commit=$commit" \
     --query jobId --output text)
 echo "Submitted job $job_id"
@@ -42,4 +46,5 @@ if [[ $status != SUCCEEDED ]]; then
 fi
 
 bucket=$(jq -r '.container.environment[] | select(.name == "RESULTS_BUCKET") | .value' <<< "$job")
-aws s3 cp "s3://$bucket/$job_id/" results/ --recursive --no-progress
+prefix=$(jq -r '.container.environment[] | select(.name == "RESULTS_PREFIX") | .value' <<< "$job")
+aws s3 cp "s3://$bucket/$prefix$job_id/" results/ --recursive --no-progress

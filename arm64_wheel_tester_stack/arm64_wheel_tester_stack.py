@@ -1,3 +1,5 @@
+import re
+
 from aws_cdk import (
     ArnFormat,
     CfnOutput,
@@ -20,9 +22,11 @@ from aws_cdk import (
 )
 from constructs import Construct
 
-# test/run-on-batch.sh refers to the queue and job definition by these names.
+# test/run-on-batch.sh refers to the queue by this name, and to its repository's
+# job definition by this prefix and the repository's owner.
 JOB_QUEUE_NAME = 'arm64-wheel-tester'
-JOB_DEFINITION_NAME = 'arm64-wheel-tester'
+JOB_DEFINITION_PREFIX = 'arm64-wheel-tester-'
+REPOSITORY_NAME = 'arm64-python-wheel-tester'
 GITHUB_OIDC_HOST = 'token.actions.githubusercontent.com'
 GITHUB_ENVIRONMENT = 'batch'
 
@@ -44,10 +48,20 @@ class Arm64WheelTesterStack(Stack):
     def __init__(self, scope: Construct, id: str, **kwargs) -> None:
         super().__init__(scope, id, **kwargs)
 
-        github_owner = CfnParameter(self, 'GitHubOwner',
-            description='Owner of the arm64-python-wheel-tester repository whose batch environment may run the tests',
-            allowed_pattern='[A-Za-z0-9-]+').value_as_string
-        github_repo = f'{github_owner}/arm64-python-wheel-tester'
+        # The owners of the arm64-python-wheel-tester repositories whose workflows
+        # may run the tests here (cdk.json, or -c github_owners=a,b). Each gets
+        # its own role, job definition, logs and results prefix; the hosts and
+        # the queue are shared, so their jobs run one after the other.
+        github_owners = self.node.try_get_context('github_owners')
+        if isinstance(github_owners, str):
+            github_owners = github_owners.split(',')
+        if not github_owners:
+            raise ValueError('set the github_owners context to the repositories\' owners')
+        for owner in github_owners:
+            if not re.fullmatch(r'[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?', owner):
+                raise ValueError(f'not a GitHub owner: {owner!r}')
+        if len(set(github_owners)) != len(github_owners):
+            raise ValueError(f'github_owners lists an owner twice: {github_owners}')
         alert_email = CfnParameter(self, 'AlertEmail',
             description='Email address that gets the region\'s GuardDuty findings').value_as_string
 
@@ -132,17 +146,45 @@ class Arm64WheelTesterStack(Stack):
             enforce_ssl=True,
             lifecycle_rules=[s3.LifecycleRule(expiration=Duration.days(14))])
 
-        log_group = logs.LogGroup(self, 'JobLogs', retention=logs.RetentionDays.ONE_MONTH)
+        if self.node.try_get_context('create_github_oidc_provider') in (None, True, 'true'):
+            provider_arn = iam.OidcProviderNative(self, 'GitHubOidcProvider',
+                url=f'https://{GITHUB_OIDC_HOST}',
+                client_ids=['sts.amazonaws.com']).oidc_provider_arn
+        else:
+            provider_arn = self.format_arn(service='iam', region='', resource='oidc-provider',
+                resource_name=GITHUB_OIDC_HOST)
 
-        job_role = iam.Role(self, 'JobRole', assumed_by=iam.ServicePrincipal('ecs-tasks.amazonaws.com'))
+        for owner in github_owners:
+            self._add_repository(owner, provider_arn, queue, results_bucket)
+
+        # The tests run code from PyPI with internet access, so mail what
+        # GuardDuty finds (for example mining, scanning or stolen credentials).
+        alerts = sns.Topic(self, 'GuardDutyFindings')
+        alerts.add_subscription(sns_subscriptions.EmailSubscription(alert_email))
+        events.Rule(self, 'GuardDutyFindingsRule',
+            description='Email GuardDuty findings',
+            event_pattern=events.EventPattern(source=['aws.guardduty'], detail_type=['GuardDuty Finding']),
+            targets=[events_targets.SnsTopic(alerts, authorize_using_role=True)])
+
+    def _add_repository(self, owner, provider_arn, queue, results_bucket):
+        """Lets the batch environment of owner's repository run the tests for its own commits."""
+        github_repo = f'{owner}/{REPOSITORY_NAME}'
+        job_definition_name = f'{JOB_DEFINITION_PREFIX}{owner}'
+        results_prefix = f'{owner}/'
+
+        log_group = logs.LogGroup(self, f'JobLogs-{owner}', retention=logs.RetentionDays.ONE_MONTH)
+
+        job_role = iam.Role(self, f'JobRole-{owner}', assumed_by=iam.ServicePrincipal('ecs-tasks.amazonaws.com'))
         job_role.add_to_policy(iam.PolicyStatement(
             actions=['s3:PutObject'],
-            resources=[results_bucket.arn_for_objects('*')]))
+            resources=[results_bucket.arn_for_objects(f'{results_prefix}*')]))
 
-        job_definition = batch.EcsJobDefinition(self, 'JobDefinition',
-            job_definition_name=JOB_DEFINITION_NAME,
+        # The job clones only this repository, so a role that may submit it can
+        # run only that repository's commits (unless it overrides the command).
+        batch.EcsJobDefinition(self, f'JobDefinition-{owner}',
+            job_definition_name=job_definition_name,
             timeout=Duration.hours(2),
-            container=batch.EcsEc2ContainerDefinition(self, 'JobContainer',
+            container=batch.EcsEc2ContainerDefinition(self, f'JobContainer-{owner}',
                 image=ecs.ContainerImage.from_registry('public.ecr.aws/amazonlinux/amazonlinux:2023'),
                 command=['bash', '-c', JOB_BOOTSTRAP, 'bootstrap', 'Ref::commit'],
                 # The tests run in sibling containers on the host's Docker, outside
@@ -152,6 +194,7 @@ class Arm64WheelTesterStack(Stack):
                 environment={
                     'REPO_URL': f'https://github.com/{github_repo}.git',
                     'RESULTS_BUCKET': results_bucket.bucket_name,
+                    'RESULTS_PREFIX': results_prefix,
                 },
                 job_role=job_role,
                 logging=ecs.LogDriver.aws_logs(stream_prefix='job', log_group=log_group),
@@ -164,17 +207,10 @@ class Arm64WheelTesterStack(Stack):
                         container_path='/var/lib/wheel-tester'),
                 ]))
 
-        if self.node.try_get_context('create_github_oidc_provider') in (None, True, 'true'):
-            provider_arn = iam.OidcProviderNative(self, 'GitHubOidcProvider',
-                url=f'https://{GITHUB_OIDC_HOST}',
-                client_ids=['sts.amazonaws.com']).oidc_provider_arn
-        else:
-            provider_arn = self.format_arn(service='iam', region='', resource='oidc-provider',
-                resource_name=GITHUB_OIDC_HOST)
-
         # The repository's settings must limit this environment to master (see
         # the README).
-        github_role = iam.Role(self, 'GitHubRole',
+        github_role = iam.Role(self, f'GitHubRole-{owner}',
+            role_name=f'arm64-wheel-tester-github-{owner}',
             description=f'Assumed by the wheel tester workflow in the {GITHUB_ENVIRONMENT} environment of {github_repo}',
             assumed_by=iam.WebIdentityPrincipal(provider_arn, conditions={
                 'StringEquals': {
@@ -187,8 +223,8 @@ class Arm64WheelTesterStack(Stack):
             actions=['batch:SubmitJob'],
             resources=[
                 queue.job_queue_arn,
-                self.format_arn(service='batch', resource='job-definition', resource_name=JOB_DEFINITION_NAME),
-                self.format_arn(service='batch', resource='job-definition', resource_name=f'{JOB_DEFINITION_NAME}:*'),
+                self.format_arn(service='batch', resource='job-definition', resource_name=job_definition_name),
+                self.format_arn(service='batch', resource='job-definition', resource_name=f'{job_definition_name}:*'),
             ]))
         # DescribeJobs has no resource-level permissions.
         github_role.add_to_policy(iam.PolicyStatement(actions=['batch:DescribeJobs'], resources=['*']))
@@ -199,19 +235,11 @@ class Arm64WheelTesterStack(Stack):
                 arn_format=ArnFormat.COLON_RESOURCE_NAME)]))
         github_role.add_to_policy(iam.PolicyStatement(
             actions=['s3:ListBucket'],
-            resources=[results_bucket.bucket_arn]))
+            resources=[results_bucket.bucket_arn],
+            conditions={'StringLike': {'s3:prefix': f'{results_prefix}*'}}))
         github_role.add_to_policy(iam.PolicyStatement(
             actions=['s3:GetObject'],
-            resources=[results_bucket.arn_for_objects('*')]))
+            resources=[results_bucket.arn_for_objects(f'{results_prefix}*')]))
 
-        # The tests run code from PyPI with internet access, so mail what
-        # GuardDuty finds (for example mining, scanning or stolen credentials).
-        alerts = sns.Topic(self, 'GuardDutyFindings')
-        alerts.add_subscription(sns_subscriptions.EmailSubscription(alert_email))
-        events.Rule(self, 'GuardDutyFindingsRule',
-            description='Email GuardDuty findings',
-            event_pattern=events.EventPattern(source=['aws.guardduty'], detail_type=['GuardDuty Finding']),
-            targets=[events_targets.SnsTopic(alerts, authorize_using_role=True)])
-
-        CfnOutput(self, 'GitHubRoleArn', value=github_role.role_arn,
-            description='Set as the AWS_ROLE_ARN variable of the GitHub repository')
+        CfnOutput(self, f'GitHubRoleArn-{owner}', value=github_role.role_arn,
+            description=f'Set as the AWS_ROLE_ARN variable of {github_repo}')

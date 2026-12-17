@@ -24,5 +24,5 @@ su tester -c 'docker run --rm \
     --env WORK_PATH=$(realpath test) \
     wheel-tester/testhost python3 /io/test-packages.py --skip-webpage'
 
-aws s3 cp test/results/ "s3://$RESULTS_BUCKET/$AWS_BATCH_JOB_ID/" \
+aws s3 cp test/results/ "s3://$RESULTS_BUCKET/$RESULTS_PREFIX$AWS_BATCH_JOB_ID/" \
     --recursive --exclude '*' --include 'results-*.json.gz' --no-progress

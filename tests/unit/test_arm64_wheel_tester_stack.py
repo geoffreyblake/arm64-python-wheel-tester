@@ -9,11 +9,13 @@ from aws_cdk.assertions import Match, Template
 from arm64_wheel_tester_stack.arm64_wheel_tester_stack import (
     GITHUB_ENVIRONMENT, JOB_BOOTSTRAP, Arm64WheelTesterStack)
 
-WORKFLOW = Path(__file__).parents[2] / '.github' / 'workflows' / 'wheel-test.yaml'
+ROOT = Path(__file__).parents[2]
+WORKFLOW = ROOT / '.github' / 'workflows' / 'wheel-test.yaml'
+OWNERS = ['geoffreyblake', 'AWSjswinney']
 
 
 def synth(context=None):
-    app = cdk.App(context=context)
+    app = cdk.App(context={'github_owners': OWNERS, **(context or {})})
     stack = Arm64WheelTesterStack(app, 'test', env=cdk.Environment(region='us-east-1'))
     return Template.from_stack(stack)
 
@@ -26,6 +28,12 @@ def only(template, resource_type):
 
 def join(*parts):
     return {'Fn::Join': ['', list(parts)]}
+
+
+def resources_of(template, resource_type, prefix):
+    found = {k: v['Properties'] for k, v in template.find_resources(resource_type).items() if k.startswith(prefix)}
+    assert len(found) == 1, found
+    return next(iter(found.items()))
 
 
 def policy_of(template, role_prefix):
@@ -46,23 +54,24 @@ def test_github_role_trusts_only_the_environment_of_the_repository():
         'Url': 'https://token.actions.githubusercontent.com',
         'ClientIdList': ['sts.amazonaws.com'],
     }]
-    template.has_resource_properties('AWS::IAM::Role', {
-        'AssumeRolePolicyDocument': {
-            'Statement': [{
-                'Action': 'sts:AssumeRoleWithWebIdentity',
-                'Effect': 'Allow',
-                'Principal': {'Federated': {'Ref': next(iter(provider))}},
-                'Condition': {
-                    'StringEquals': {
-                        'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
-                        'token.actions.githubusercontent.com:sub': join(
-                            'repo:', {'Ref': 'GitHubOwner'},
-                            '/arm64-python-wheel-tester:environment:batch'),
-                    },
+    roles = [r for r in template.find_resources('AWS::IAM::Role').values()
+             if 'Federated' in r['Properties']['AssumeRolePolicyDocument']['Statement'][0]['Principal']]
+    assert sorted(r['Properties']['RoleName'] for r in roles) == sorted(
+        f'arm64-wheel-tester-github-{owner}' for owner in OWNERS)
+    for owner in OWNERS:
+        _, role = resources_of(template, 'AWS::IAM::Role', f'GitHubRole{owner}')
+        assert role['AssumeRolePolicyDocument']['Statement'] == [{
+            'Action': 'sts:AssumeRoleWithWebIdentity',
+            'Effect': 'Allow',
+            'Principal': {'Federated': {'Ref': next(iter(provider))}},
+            'Condition': {
+                'StringEquals': {
+                    'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
+                    'token.actions.githubusercontent.com:sub':
+                        f'repo:{owner}/arm64-python-wheel-tester:environment:batch',
                 },
-            }],
-        },
-    })
+            },
+        }]
     # A job that asks for an OIDC token (id-token: write) must be in the environment, or it
     # cannot assume the role.
     jobs = re.split(r'^  ([\w-]+):\n', WORKFLOW.read_text().split('\njobs:\n', 1)[1], flags=re.M)
@@ -155,21 +164,43 @@ def test_schedule_updates_the_compute_environment_weekly():
     })
 
 
-def test_job_takes_the_commit_as_an_argument():
+def test_each_repository_has_a_job_for_its_own_commits():
     template = synth()
-    job_definition = only(template, 'AWS::Batch::JobDefinition')
-    assert job_definition['JobDefinitionName'] == 'arm64-wheel-tester'
     assert only(template, 'AWS::Batch::JobQueue')['JobQueueName'] == 'arm64-wheel-tester'
-    container = job_definition['ContainerProperties']
-    command = container['Command']
-    assert command[:2] == ['bash', '-c']
-    assert 'Ref::' not in command[2]
-    assert command[3:] == ['bootstrap', 'Ref::commit']
-    assert {'Type': 'VCPU', 'Value': '16'} in container['ResourceRequirements']
-    environment = {e['Name']: e['Value'] for e in container['Environment']}
-    assert environment['REPO_URL'] == join(
-        'https://github.com/', {'Ref': 'GitHubOwner'}, '/arm64-python-wheel-tester.git')
-    assert set(environment) == {'REPO_URL', 'RESULTS_BUCKET'}
+    template.resource_count_is('AWS::Batch::JobDefinition', len(OWNERS))
+    for owner in OWNERS:
+        _, job_definition = resources_of(template, 'AWS::Batch::JobDefinition', f'JobDefinition{owner}')
+        # test/run-on-batch.sh submits arm64-wheel-tester-$GITHUB_REPOSITORY_OWNER.
+        assert job_definition['JobDefinitionName'] == f'arm64-wheel-tester-{owner}'
+        container = job_definition['ContainerProperties']
+        command = container['Command']
+        assert command[:2] == ['bash', '-c']
+        assert 'Ref::' not in command[2]
+        assert command[3:] == ['bootstrap', 'Ref::commit']
+        assert {'Type': 'VCPU', 'Value': '16'} in container['ResourceRequirements']
+        environment = {e['Name']: e['Value'] for e in container['Environment']}
+        assert environment['REPO_URL'] == f'https://github.com/{owner}/arm64-python-wheel-tester.git'
+        assert environment['RESULTS_PREFIX'] == f'{owner}/'
+        assert set(environment) == {'REPO_URL', 'RESULTS_BUCKET', 'RESULTS_PREFIX'}
+        role = container['JobRoleArn']['Fn::GetAtt'][0]
+        assert role.startswith(f'JobRole{owner}')
+        logs = container['LogConfiguration']['Options']['awslogs-group']['Ref']
+        assert logs.startswith(f'JobLogs{owner}')
+    script = (ROOT / 'test' / 'run-on-batch.sh').read_text()
+    assert '--job-definition "arm64-wheel-tester-$owner"' in script
+    assert 'owner=${GITHUB_REPOSITORY_OWNER:?' in script
+
+
+def test_owners_come_from_cdk_json_and_are_checked():
+    assert json.loads((ROOT / 'cdk.json').read_text())['context']['github_owners'] == OWNERS
+    template = synth({'github_owners': 'one,two-2'})
+    template.resource_count_is('AWS::Batch::JobDefinition', 2)
+    for owners in [[], 'a b', ['-a'], ['a'] * 2, ['x' * 40]]:
+        try:
+            synth({'github_owners': owners})
+        except ValueError:
+            continue
+        raise AssertionError(owners)
 
 
 def test_bootstrap_rejects_anything_but_a_commit_sha():
@@ -181,18 +212,27 @@ def test_bootstrap_rejects_anything_but_a_commit_sha():
 def test_roles_have_only_the_permissions_they_need():
     template = synth()
     bucket = bucket_arn(template)
-    objects = join(bucket, '/*')
-    assert policy_of(template, 'JobRole') == [
-        {'Action': 's3:PutObject', 'Effect': 'Allow', 'Resource': objects}]
-    github = {s['Action']: s['Resource'] for s in policy_of(template, 'GitHubRole')}
-    assert set(github) == {
-        'batch:SubmitJob', 'batch:DescribeJobs', 'logs:GetLogEvents', 's3:ListBucket', 's3:GetObject'}
     queue = next(iter(template.find_resources('AWS::Batch::JobQueue')))
-    assert github['batch:SubmitJob'][0] == {'Fn::GetAtt': [queue, 'JobQueueArn']}
-    assert len(github['batch:SubmitJob']) == 3
-    assert github['batch:DescribeJobs'] == '*'
-    assert github['s3:ListBucket'] == bucket
-    assert github['s3:GetObject'] == objects
+    for owner in OWNERS:
+        objects = join(bucket, f'/{owner}/*')
+        assert policy_of(template, f'JobRole{owner}') == [
+            {'Action': 's3:PutObject', 'Effect': 'Allow', 'Resource': objects}]
+        statements = policy_of(template, f'GitHubRole{owner}')
+        github = {s['Action']: s['Resource'] for s in statements}
+        assert set(github) == {
+            'batch:SubmitJob', 'batch:DescribeJobs', 'logs:GetLogEvents', 's3:ListBucket', 's3:GetObject'}
+        # Only the queue and this repository's job definition, not the other repositories'.
+        assert github['batch:SubmitJob'][0] == {'Fn::GetAtt': [queue, 'JobQueueArn']}
+        assert [json.dumps(r) for r in github['batch:SubmitJob'][1:]] == [
+            json.dumps(r) for r in github['batch:SubmitJob'][1:] if f'job-definition/arm64-wheel-tester-{owner}' in json.dumps(r)]
+        assert len(github['batch:SubmitJob']) == 3
+        assert github['batch:DescribeJobs'] == '*'
+        logs = next(s for s in statements if s['Action'] == 'logs:GetLogEvents')
+        assert f'JobLogs{owner}' in json.dumps(logs['Resource'])
+        listing = next(s for s in statements if s['Action'] == 's3:ListBucket')
+        assert listing['Resource'] == bucket
+        assert listing['Condition'] == {'StringLike': {'s3:prefix': f'{owner}/*'}}
+        assert github['s3:GetObject'] == objects
 
 
 def test_results_bucket_is_private_and_short_lived():
