@@ -2,6 +2,7 @@
 
 import re
 import os
+import gzip
 import json
 import time
 import yaml
@@ -14,8 +15,8 @@ import multiprocessing
 from datetime import datetime
 from collections import defaultdict
 
-process_results = importlib.import_module("process-results")
-generate_website = importlib.import_module("generate-website")
+process_results = importlib.import_module("generate-report")
+generate_website = importlib.import_module("fetch-and-publish")
 
 SLOW_INSTALL_TIME = 60
 # container-script.sh prints this line, then the end of the dry run's output, when the dry run fails
@@ -25,11 +26,13 @@ TIMEOUT = 600
 
 def main():
     parser = argparse.ArgumentParser(description="Run wheel tests")
-    parser.add_argument('--token', type=str, help="Github API token")
     parser.add_argument('--ignore', type=str, action='append', help='Ignore tests with the specified name; can be used more than once.', default=[])
     parser.add_argument('--container', type=str, nargs='*', help='Specify which containers to test')
     parser.add_argument('--packages', type=str, nargs='*', help='Specify which packages to test')
-    parser.add_argument('--skip-webpage', action='store_true', help='Do not download history from GitHub to generate the web report')
+    parser.add_argument('--skip-webpage', action='store_true', help='Do not generate the web report')
+    parser.add_argument('--results-dir', type=str, help='Local directory containing previous result files', default=None)
+    parser.add_argument('--results-branch', type=str, help='Git branch containing previous result files (e.g. fork/gh-pages)', default=None)
+    parser.add_argument('--repo-path', type=str, help='Path to the git repo (for use with --results-branch)', default='.')
     args = parser.parse_args()
 
     # change working directory the path of this script
@@ -94,12 +97,10 @@ def main():
         os.mkdir(output_dir)
     except FileExistsError:
         pass
-    with open(f'{output_dir}/results.json', 'w') as f:
-        json.dump(results, f, indent=2)
-    subprocess.run(['xz', 'results.json'], check=True, cwd=output_dir)
     now = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    new_results_file = f'{output_dir}/results-{now}.json.xz'
-    os.rename(f'{output_dir}/results.json.xz', new_results_file)
+    new_results_file = f'{output_dir}/results-{now}.json.gz'
+    with gzip.open(new_results_file, 'wt') as f:
+        json.dump(results, f, indent=2)
 
     print("process results...")
     # Also generate an html report of the results
@@ -114,10 +115,11 @@ def main():
     print("generate the website...")
     generate_website.generate_website(output_dir='build',
             new_results=new_results_file,
-            github_token=args.token,
-            days_ago_list=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 21],
             compare_weekday_num=0,
-            ignore_tests=args.ignore)
+            ignore_tests=args.ignore,
+            results_dir=args.results_dir,
+            results_branch=args.results_branch,
+            repo_path=args.repo_path)
 
 
 def do_test_lambda(x):
@@ -221,13 +223,14 @@ def do_test(package_main_name, package_list, container, test_sh_script, test_py_
     if binary_version := process_pip_report(f"{work_dir}/pip_binary.json", primary_package):
         result['installed-version'] = binary_version
 
-    # A failed test's log is its own; a passing one's is the end of its failed dry run, if any
+    # Each night's file stays on gh-pages, so keep only the end of a failed test's log
+    # (the report shows its last 20 lines), or, for a passing test, the end of its failed dry run
     if not result['test-passed']:
-        result['output'] = output
+        result['output'] = '\n'.join(output.splitlines()[-50:])
     elif result['dryrun-failed']:
-        result['output'] = dryrun_failed + dryrun_output
+        result['output'] = '\n'.join((dryrun_failed + dryrun_output).splitlines()[:20])
     else:
-        result['output'] = output
+        result['output'] = ''
 
     outcome = "passed" if result['test-passed'] else "failed"
     print(f"{package_manager}: Package {package_main_name} on {test_name} {outcome}.")
