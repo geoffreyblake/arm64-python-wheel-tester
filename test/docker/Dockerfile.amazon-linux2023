@@ -1,11 +1,12 @@
-FROM amazonlinux:2023
+FROM public.ecr.aws/amazonlinux/amazonlinux:2023
 
-RUN yum install -y \
+RUN dnf install -y \
         "@Development tools" \
         python3-devel \
         python3-pip \
-        python3-virtualenv \
         libgomp \
         mesa-libGL
-RUN python3 -m venv .test
-RUN /bin/bash -c "source .test/bin/activate && python3 -m pip install --upgrade pip"
+
+RUN /bin/bash -c "python3 -m venv /python-venv && source /python-venv/bin/activate && pip install --upgrade pip"
+ENV PATH=/python-venv/bin:$PATH
+ENV VIRTUAL_ENV=/python-venv

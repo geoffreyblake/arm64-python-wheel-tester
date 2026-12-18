@@ -385,7 +385,10 @@ def print_table_by_distro_report(test_results_fname_list, ignore_tests=[], compa
                     show_output = True
                 if result["installed-version"]:
                     html.append(make_badge(classes=['passed'], text=f"installed version {result['installed-version']}"))
-                if result["installed-version"] and (result["installed-version"] != result["latest-version"]):
+                if result.get('dryrun-failed'):
+                    html.append(make_badge(classes=['warning'], text='latest not installable'))
+                    show_output = True
+                elif result["installed-version"] and (result["installed-version"] != result["latest-version"]):
                     html.append(make_badge(classes=['warning'], text=f"latest version {result['latest-version']}"))
                 if result['build-required']:
                     html.append(make_badge(classes=['warning'], text='build required'))
@@ -396,7 +399,8 @@ def print_table_by_distro_report(test_results_fname_list, ignore_tests=[], compa
                     show_output = True
 
                 if show_output:
-                    html.append(date_of_last_passing_html(wheel, test_name))
+                    if not result['test-passed']:
+                        html.append(date_of_last_passing_html(wheel, test_name))
                     output_id = html_escape(f"output_{test_result_file.date}_{wheel}_{test_name}")
                     output_html = html_escape(result['output'])
                     html.append(f'<input type="checkbox" id="{output_id}" class="output-toggle" />')

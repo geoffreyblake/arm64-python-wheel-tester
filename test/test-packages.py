@@ -6,6 +6,7 @@ import json
 import time
 import yaml
 import argparse
+import tempfile
 import importlib
 import itertools
 import subprocess
@@ -17,6 +18,8 @@ process_results = importlib.import_module("process-results")
 generate_website = importlib.import_module("generate-website")
 
 SLOW_INSTALL_TIME = 60
+# container-script.sh prints this line, then the end of the dry run's output, when the dry run fails
+DRYRUN_FAILED = 'The dry run, with the latest releases, failed:\n'
 TIMEOUT = 600
 
 
@@ -42,12 +45,12 @@ def main():
             'YUM': 'container-yum-test.sh',
         }
         containers = {
-            'amazon-linux2': ['PIP', 'CONDA'],
-            'focal': ['PIP', 'APT', 'CONDA'],
-            'jammy': ['PIP', 'APT'],
+            'jammy': ['PIP'],
             'noble': ['PIP'],
-            'amazon-linux2-py38': ['PIP'],
-            'amazon-linux2023': ['PIP', 'YUM'],
+            'resolute': ['PIP'],
+            'amazon-linux2023': ['PIP'],
+            'amazon-linux2023-py311': ['PIP'],
+            'amazon-linux2023-py313': ['PIP'],
         }
         if args.container is not None and len(args.container) > 0:
             test_containers = args.container
@@ -73,12 +76,12 @@ def main():
             yield (package_main_name, package_list, container, test_shell_script, py_script, test_name, package_manager)
 
     results_list = []
-    with multiprocessing.Pool(processes=os.cpu_count(), initializer=do_test_initializer) as pool:
+    with multiprocessing.Pool(processes=os.cpu_count()) as pool:
         for result in pool.imap_unordered(do_test_lambda, get_test_set()):
             results_list.append(result)
 
-    # cleanup subprocess work directories
-    subprocess.run('rm -rf work_pid*', shell=True)
+    # remove the tests' work directories
+    subprocess.run('rm -rf work_*', shell=True)
 
     results = defaultdict(dict)
     for result in results_list:
@@ -117,16 +120,6 @@ def main():
             ignore_tests=args.ignore)
 
 
-process_work_dir = ''
-
-
-def do_test_initializer():
-    global process_work_dir
-    process_work_dir = "work_pid_%d" % os.getpid()
-    os.mkdir(process_work_dir)
-    subprocess.run(f'cp container-* {process_work_dir}/', shell=True)
-
-
 def do_test_lambda(x):
     return do_test(*x)
 
@@ -158,22 +151,32 @@ def do_test(package_main_name, package_list, container, test_sh_script, test_py_
         'slow-install': False,
         'latest-version': None,
         'installed-version': None,
+        'dryrun-failed': False,
         'timeout': False,
         'runtime': 0,
         'wheel': package_main_name,
         'test-name': test_name,
     }
-    with open(f'{process_work_dir}/test-script.py', 'w') as f:
+    # A fresh directory for each test, and the script read-only, so that a
+    # package cannot change another test's script or pip reports.
+    work_dir = os.path.relpath(tempfile.mkdtemp(prefix='work_', dir='.'))
+    with open(f'{work_dir}/test-script.py', 'w') as f:
         f.write(test_py_script)
     wd = os.environ['WORK_PATH']
     start = time.time()
     proc = subprocess.run(['docker', 'run',
-            '-d', '-v', f'{wd}/{process_work_dir}:/io',
+            '-d', '-v', f'{wd}/{work_dir}:/io',
+            '-v', f'{wd}/{test_sh_script}:/opt/wheel-tester/{test_sh_script}:ro',
             '--env', f'PACKAGE_LIST={package_list}',
             f'wheel-tester/{container}',
-            'bash', f'/io/{test_sh_script}'],
+            'bash', f'/opt/wheel-tester/{test_sh_script}'],
             encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     container_id = proc.stdout.strip()
+
+    if proc.returncode != 0 or not container_id:
+        print(f"{package_manager}: Package {package_main_name} on {test_name} failed to start container: {container_id}")
+        result['output'] = container_id
+        return result
 
     # wait until the timeout for the container to complete
     while True:
@@ -196,7 +199,8 @@ def do_test(package_main_name, package_list, container, test_sh_script, test_py_
     return_code = int(proc.stdout.strip())
     proc = subprocess.run(['docker', 'logs', container_id],
             encoding='utf-8', stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    output = proc.stdout
+    output, dryrun_failed, dryrun_output = proc.stdout.partition(DRYRUN_FAILED)
+    result['dryrun-failed'] = bool(dryrun_failed)
 
     if time.time() - start > SLOW_INSTALL_TIME:
         result['slow-install'] = True
@@ -212,12 +216,18 @@ def do_test(package_main_name, package_list, container, test_sh_script, test_py_
 
     # Primary package assumed the first listed
     primary_package = package_list.split()[0] 
-    if latest_version := process_pip_report(f"{process_work_dir}/pip_latest.json", primary_package):
+    if latest_version := process_pip_report(f"{work_dir}/pip_latest.json", primary_package):
         result["latest-version"] = latest_version
-    if binary_version := process_pip_report(f"{process_work_dir}/pip_binary.json", primary_package):
+    if binary_version := process_pip_report(f"{work_dir}/pip_binary.json", primary_package):
         result['installed-version'] = binary_version
 
-    result['output'] = output
+    # A failed test's log is its own; a passing one's is the end of its failed dry run, if any
+    if not result['test-passed']:
+        result['output'] = output
+    elif result['dryrun-failed']:
+        result['output'] = dryrun_failed + dryrun_output
+    else:
+        result['output'] = output
 
     outcome = "passed" if result['test-passed'] else "failed"
     print(f"{package_manager}: Package {package_main_name} on {test_name} {outcome}.")
