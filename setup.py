@@ -19,11 +19,11 @@ setuptools.setup(
     packages=setuptools.find_packages(where="arm64_wheel_tester_stack"),
 
     install_requires=[
-        "aws-cdk-lib>=2.0.0",
+        "aws-cdk-lib>=2.278.0",
         "constructs>=10.0.0",
     ],
 
-    python_requires=">=3.8",
+    python_requires=">=3.10",
 
     classifiers=[
         "Development Status :: 4 - Beta",

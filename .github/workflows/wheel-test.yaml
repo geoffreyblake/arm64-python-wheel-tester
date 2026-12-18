@@ -12,44 +12,104 @@ concurrency:
   group: wheel-tester
 
 jobs:
+  # Only this job gets AWS credentials, so it installs nothing from PyPI.
   ubuntu_wheel_test:
-    runs-on: [self-hosted, linux, ARM64]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
     name: "Test Python Wheels"
+    # The stack's role trusts only jobs in this environment.
+    environment: batch
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
-      - name: Clean up orphaned containers and images
-        run: |
-          docker container prune -f
-          docker image prune -f
-          docker builder prune -f
+      - name: Get AWS credentials
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          # The stack's role allows sessions of up to 4 hours.
+          role-duration-seconds: 14400
 
-      - name: Setup or update test containers
-        run: test/setup-containers.sh
+      - name: Run the tests on AWS Batch
+        run: test/run-on-batch.sh "$GITHUB_SHA"
+
+      - name: Keep the results file
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results
+          path: test/results/results-*.json.gz
+          if-no-files-found: error
+
+  # Installs jinja2 and requests from PyPI, so it gets a read-only token.
+  report:
+    needs: ubuntu_wheel_test
+    runs-on: ubuntu-24.04-arm
+    name: "Build the report"
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Get the results file
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: results
+          path: test/results
 
       - name: Fetch gh-pages results
         run: git fetch origin gh-pages
 
-      - name: Execute tests and generate report
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Generate report
         run: |
-          docker run -i --rm \
-          -u $(id -u) \
-          -v /var/run/docker.sock:/var/run/docker.sock \
-          -v $(pwd)/test:/io \
-          -v $(pwd):/repo \
-          --env WORK_PATH=$(realpath test) \
-          wheel-tester/testhost python3 /io/test-packages.py \
+          pip install --require-hashes --only-binary :all: -r test/requirements-report.txt
+          cd test
+          python fetch-and-publish.py -o build \
+                     --new-results results/results-*.json.gz \
                      --results-branch origin/gh-pages \
-                     --repo-path /repo
+                     --repo-path .. \
+                     --compare-weekday-num 0
 
       - name: Copy results for gh-pages
         run: |
           mkdir -p test/build/results
           cp test/results/results-*.json.gz test/build/results/
 
+      - name: Keep the site
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: test/build
+          if-no-files-found: error
+
+  # Has the write token, so it runs only pinned actions and installs nothing.
+  publish:
+    needs: report
+    runs-on: ubuntu-24.04-arm
+    name: "Publish the report"
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Get the site
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: test/build
+
       - name: Upload report to github pages
-        uses: JamesIves/github-pages-deploy-action@4.1.5
+        uses: JamesIves/github-pages-deploy-action@0f24da7de3e7e135102609a4c9633b025be8411b # 4.1.5
         with:
           branch: gh-pages
           folder: test/build

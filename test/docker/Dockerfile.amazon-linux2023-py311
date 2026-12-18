@@ -5,7 +5,15 @@ RUN dnf install -y \
         python3.11-devel \
         python3.11-pip \
         libgomp \
-        mesa-libGL
+        mesa-libGL \
+        shadow-utils
+
+# Install and test as an unprivileged user with the uid of the user who runs
+# the tests, so that it owns each test's work directory.
+ARG USER_UID=1000
+RUN getent passwd $USER_UID > /dev/null || useradd -m --no-log-init -u $USER_UID tester
+RUN install -d -o $USER_UID /python-venv
+USER $USER_UID
 
 RUN /bin/bash -c "python3.11 -m venv /python-venv && source /python-venv/bin/activate && pip install --upgrade pip"
 ENV PATH=/python-venv/bin:$PATH

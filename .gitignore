@@ -5,7 +5,7 @@
 cdk.out/
 
 # Python caching
-arm64_wheel_tester_stack/__pycache__/
+__pycache__/
 
 # Python egg-info
 arm64_wheel_tester_stack/arm64_wheel_tester_stack.egg-info/

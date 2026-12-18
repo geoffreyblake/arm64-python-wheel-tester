@@ -1,0 +1,3 @@
+-c requirements-report.txt
+-r requirements-report.in
+pyyaml

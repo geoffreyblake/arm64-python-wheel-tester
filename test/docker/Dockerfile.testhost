@@ -17,4 +17,7 @@ USER $USER_NAME:$USER_GID
 RUN python3.13 -m venv $HOME/python-venv
 ENV PATH=/home/$USER_NAME/python-venv/bin:$PATH
 ENV VIRTUAL_ENV=/home/$USER_NAME/python-venv
-RUN pip install --upgrade pip pyyaml requests jinja2
+# This image can use the host's Docker socket, so install only the pinned,
+# hashed wheels in requirements-testhost.txt.
+COPY requirements-testhost.txt /tmp/
+RUN pip install --require-hashes --only-binary :all: -r /tmp/requirements-testhost.txt
